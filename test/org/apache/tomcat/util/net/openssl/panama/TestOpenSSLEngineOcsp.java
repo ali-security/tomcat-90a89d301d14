@@ -27,7 +27,9 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -249,6 +251,10 @@ public class TestOpenSSLEngineOcsp {
             }
             respond(exchange, 500, new byte[0]);
         });
+        ocspResponder.createContext("/error", exchange -> respond(exchange, 500, new byte[0]));
+        ocspResponder.createContext("/invalid", exchange -> respond(exchange, 200,
+                "This is not an OCSP response".getBytes(StandardCharsets.ISO_8859_1)));
+        ocspResponder.createContext("/large", exchange -> respond(exchange, 200, new byte[200 * 1024]));
         // Valid responses
         ocspResponder.createContext("/good", exchange -> respondOcsp(exchange,
                 new ResponseSpec(V_OCSP_CERTSTATUS_GOOD, caCert, caKey)));
@@ -367,9 +373,57 @@ public class TestOpenSSLEngineOcsp {
         Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN, processOCSPRequest(responderUrl("/slow"), issuer, leaf));
         long durationMillis = (System.nanoTime() - start) / 1000000;
         // No OCSP response could be obtained
-        Assert.assertEquals(X509_V_ERR_APPLICATION_VERIFICATION, getError());
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
         Assert.assertTrue("The OCSP request took [" + durationMillis + "] ms and did not time out",
                 durationMillis < SLOW_RESPONDER_DELAY - 2000);
+        Assert.assertEquals("Client certificate accepted although the OCSP check failed", 0, verify());
+    }
+
+
+    @Test
+    public void testResponderHttpError() throws Throwable {
+        doTestOcspFailure(responderUrl("/error"), X509_V_ERR_UNABLE_TO_GET_CRL);
+    }
+
+
+    @Test
+    public void testResponderResponseTooLarge() throws Throwable {
+        doTestOcspFailure(responderUrl("/large"), X509_V_ERR_UNABLE_TO_GET_CRL);
+    }
+
+
+    @Test
+    public void testResponderUnavailable() throws Throwable {
+        int port;
+        try (ServerSocket s = new ServerSocket()) {
+            s.bind(new InetSocketAddress(HOST, 0));
+            port = s.getLocalPort();
+        }
+        // Nothing is listening on the port anymore
+        doTestOcspFailure(new URL("http://" + HOST + ":" + port + "/"), X509_V_ERR_UNABLE_TO_GET_CRL);
+    }
+
+
+    @Test
+    public void testResponderInvalidResponse() throws Throwable {
+        doTestOcspFailure(responderUrl("/invalid"), X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    private void doTestOcspFailure(URL url, int expectedError) throws Throwable {
+        createVerificationContext(false);
+
+        Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN, processOCSPRequest(url, issuer, leaf));
+        Assert.assertEquals(expectedError, getError());
+
+        /*
+         * The verification context has no current certificate so the OCSP
+         * processing in the callback returns V_OCSP_CERTSTATUS_UNKNOWN and
+         * leaves the error set by processOCSPRequest() above unchanged. This is
+         * the state the callback sees after a failed OCSP request. The
+         * certificate must be rejected.
+         */
+        Assert.assertEquals("Client certificate accepted although the OCSP check failed", 0, verify());
     }
 
 
